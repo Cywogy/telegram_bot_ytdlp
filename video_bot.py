@@ -6,6 +6,7 @@ import logging
 import tempfile
 from weakref import WeakValueDictionary
 from contextlib import asynccontextmanager
+from downloader import fetch_format, prepare_download
 from formats import candidates
 from bot_store import Store
 from video_links import SITE_NAMES, URL_RE, first_supported_link
@@ -41,6 +42,7 @@ MAX_TELEGRAM_UPLOAD = 50 * 1024 * 1024
 
 # Файл с куками (формат Netscape/cookies.txt) для сайтов, требующих авторизацию —
 COOKIES_FILE = os.environ.get("YTDLP_COOKIES_FILE")
+PROXY_URL = os.environ.get("BOT_PROXY_URL")
 
 # Ограничиваем число одновременных загрузок, чтобы не положить сервер
 MAX_CONCURRENT_DOWNLOADS = 3
@@ -60,23 +62,6 @@ async def share_format(key):
             yield
 
 
-def inspect_video(url, options):
-    with yt_dlp.YoutubeDL(options) as ydl:
-        info = ydl.extract_info(url, download=False)
-    if not info or info.get("_type") in ("playlist", "multi_video"):
-        raise ValueError("Требуется ссылка на отдельное видео")
-    return info
-
-
-def fetch_format(url, options, fmt):
-    with yt_dlp.YoutubeDL(dict(options, format=fmt["format_id"])) as ydl:
-        info = ydl.extract_info(url, download=True)
-        path = ydl.prepare_filename(info)
-    if os.path.isfile(path):
-        return path
-    return None
-
-
 async def _keep_chat_action_alive(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
     """send_chat_action живёт в Telegram около 5 секунд — повторяем её,
     пока идёт скачивание (в т.ч. пока запрос стоит в очереди на семафоре)."""
@@ -90,20 +75,7 @@ async def _keep_chat_action_alive(context: ContextTypes.DEFAULT_TYPE, chat_id: i
 
 async def deliver(url, message, context, ceiling, work_dir):
     store = context.bot_data["store"]
-    options = dict(quiet=True, no_warnings=True, noplaylist=True, playlistend=1,
-                   socket_timeout=30,
-                   max_filesize=MAX_TELEGRAM_UPLOAD,
-                   outtmpl=os.path.join(work_dir, "%(id)s.%(format_id)s.%(ext)s"),
-                   restrictfilenames=True)
-    try:
-        info = await asyncio.to_thread(inspect_video, url, options)
-    except yt_dlp.utils.DownloadError:
-        if not COOKIES_FILE or not os.path.isfile(COOKIES_FILE):
-            raise
-        # У каждого загрузчика своя копия изменяемого cookie jar.
-        options["cookiefile"] = shutil.copyfile(COOKIES_FILE, os.path.join(work_dir, "cookies.txt"))
-        info = await asyncio.to_thread(inspect_video, url, options)
-
+    info, options = await prepare_download(url, work_dir, MAX_TELEGRAM_UPLOAD, PROXY_URL, COOKIES_FILE)
     formats = candidates(info, ceiling, MAX_TELEGRAM_UPLOAD)
     if not formats:
         await message.reply_text(f"Нет готового видео со звуком до {ceiling}p в пределах 50 МБ.")
@@ -111,7 +83,7 @@ async def deliver(url, message, context, ceiling, work_dir):
     fmt = formats[0]
     source = f"{info['extractor_key']}:{info['id']}"
     key = None
-    if ("cookiefile" not in options and info.get("availability") in (None, "public")
+    if ("cookiefile" not in options and info.get("availability") == "public"
             and not info.get("is_live")):
         key = (context.bot.id, source, fmt["format_id"])
     keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Открыть оригинал", url=url)]])
@@ -160,7 +132,12 @@ async def download_and_send(url, message, context, ceiling):
                     await message.delete()
                 except TelegramError as error:
                     log.warning("Не удалось удалить сообщение: %s", error)
-    except (yt_dlp.utils.DownloadError, ValueError):
+    except yt_dlp.utils.DownloadError as error:
+        if "there is no video in this post" in str(error).lower():
+            await message.reply_text("В этой публикации не найдено видео.")
+        else:
+            await message.reply_text("Не удалось скачать видео. Проверьте доступность ссылки.")
+    except ValueError:
         await message.reply_text("Не удалось скачать видео. Проверьте доступность ссылки.")
     except Exception:
         log.exception("Ошибка обработки видео")
@@ -180,6 +157,9 @@ async def retry_download(update, context):
     url = first_supported_link(original.text or original.caption or "") if original else None
     if not url:
         await query.answer("Пришлите исходную ссылку ещё раз.")
+        return
+    if not original.from_user or original.from_user.id != query.from_user.id or not 1 <= int(height) <= 480:
+        await query.answer("Повтор недоступен.")
         return
     await query.answer()
     try:
@@ -267,13 +247,15 @@ async def on_startup(app: Application):
 def main():
     if not TOKEN:
         raise RuntimeError("Задайте BOT_TOKEN в окружении или .env")
-    application = (
+    builder = (
         Application.builder()
         .token(TOKEN)
         .concurrent_updates(8)
         .post_init(on_startup)
-        .build()
     )
+    if PROXY_URL:
+        builder.proxy(PROXY_URL).get_updates_proxy(PROXY_URL)
+    application = builder.build()
     application.add_handler(CommandHandler(["start", "help"], start))
     application.add_handler(CommandHandler("ping", ping))
     application.add_handler(CallbackQueryHandler(ping, pattern=r"^ping$"))

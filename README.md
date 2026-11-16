@@ -1,118 +1,61 @@
-# Video Bot — деплой с нуля
+# Telegram Video Bot
 
-Telegram-бот для скачивания видео (YouTube, TikTok, Instagram, Twitter/X, VK, Facebook, Reddit, Vimeo) и отправки их в чат.
+Отправьте ссылку в тексте или подписи к медиа. Бот скачает первое поддерживаемое видео и отправит его отдельным сообщением с кнопкой «Открыть оригинал». Поддерживаются YouTube, TikTok, Instagram, Twitter/X, VK, Facebook, Reddit и Vimeo.
 
-Отправьте ссылку в тексте или подписи к медиа. Бот обработает первую поддерживаемую ссылку. Под видео есть кнопка «Открыть оригинал». В группе после отправки удаляется только отдельная ссылка. Сообщения с комментарием и медиа сохраняются. Администратор может включить сохранение всех ссылок командой `/keeplinks on` и вернуть обычный режим через `/keeplinks off`. В личке исходные текстовые сообщения удаляются после успешной отправки.
+По умолчанию бот выбирает качество до 720p по короткой стороне. Лимит файла — 50 МиБ. Если готовый файл оказался больше и доступен меньший формат, бот предложит повторить загрузку.
 
-По умолчанию бот выбирает формат до 720p по короткой стороне. Для раздельных дорожек H.264 и AAC бот использует ffmpeg. Команда `/quality 480` устанавливает личный предел 480p, `/quality auto` возвращает 720p. Если размер заранее неизвестен и ролик не помещается, бот предлагает автору повтор в доступном меньшем разрешении до 480p.
+## Запуск
 
-После проверки метаданных бот ищет Telegram file_id по площадке, ID видео и выбранному формату. Одновременные запросы одного кэшируемого формата в одном процессе используют одну загрузку. При необходимости авторизации бот повторяет запрос с настроенными cookies. Такие загрузки, прямые эфиры и контент с указанным ограничением доступа обходят общий кэш.
+Нужны Docker и Docker Compose. Выполняйте команды из каталога с `docker-compose.yaml`. На действующем сервере это `/opt/docker/yt-dlp/`.
 
-Для кэша и настроек используется SQLite. По умолчанию файл `video-bot.sqlite3` создаётся в рабочей директории. Для systemd укажите `StateDirectory=video-bot` и `Environment=VIDEO_BOT_DB=/var/lib/video-bot/video-bot.sqlite3` в секции `[Service]`, если у пользователя сервиса нет прав записи в каталог проекта.
+1. Создайте `.env` рядом с Compose-файлом и укажите токен, полученный у [@BotFather](https://t.me/BotFather).
 
-## 1. Подготовка сервера
+   ```dotenv
+   BOT_TOKEN=ваш_токен
+   # BOT_PROXY_URL=socks5://user:password@proxy.example.org:1080
+   ```
 
-```bash
-sudo apt update
-sudo apt install -y python3 python3-pip python3-venv git ffmpeg
-```
+   Если нужен прокси, раскомментируйте вторую строку и подставьте свой адрес. Прокси используется для Telegram и загрузок через yt-dlp. Поддерживаются SOCKS5 и HTTP с CONNECT.
 
-## 2. Клонирование репозитория
+2. На Linux подготовьте каталоги для пользователя контейнера и запустите бота.
 
-```bash
-git clone https://github.com/Cywogy/telegram_bot_ytdlp.git
-cd telegram_bot_ytdlp
-```
+   ```bash
+   chmod 600 .env
+   sudo install -d -m 700 -o 10001 -g 10001 volumes/data volumes/tmp volumes/config
+   docker compose up -d --build
+   ```
 
-## 3. Виртуальное окружение и зависимости
+3. Отправьте боту `/ping`, затем ссылку на видео. Так вы проверите и связь с Telegram, и загрузку с внешнего сайта.
 
-Ставим зависимости вручную:
+## Команды в Telegram
 
-```bash
-python3 -m venv venv
-source venv/bin/activate
+| Команда | Действие |
+|---|---|
+| `/start`, `/help` | Показать справку |
+| `/ping` | Проверить, что бот отвечает |
+| `/quality` | Показать личную настройку качества |
+| `/quality 480`, `/quality auto` | Выбрать предел 480p или вернуть 720p |
+| `/keeplinks` | Показать настройку текущей группы |
+| `/keeplinks on`, `/keeplinks off` | Сохранять все исходные сообщения или удалять одиночную ссылку после успешной отправки. Настройку меняет администратор группы |
 
-pip install -U python-telegram-bot yt-dlp python-dotenv
-```
+## Данные и cookies
 
+Данные бота находятся в `./volumes/` рядом с Compose-файлом.
 
-## 4. Файл окружения
+| Путь | Назначение |
+|---|---|
+| `data/video-bot.sqlite3` | Настройки и Telegram file_id для повторной отправки публичных видео |
+| `tmp/` | Временные файлы загрузок. Бот очищает папку запроса после обработки |
+| `config/cookies.txt` | Необязательные cookies в формате Netscape для сайтов, требующих входа |
 
-Создайте локальный файл `.env` с токеном бота:
+Чтобы установить или обновить cookies, выполните `sudo install -m 600 -o 10001 -g 10001 cookies.txt volumes/config/cookies.txt`. Бот прочитает файл при следующей попытке загрузки с авторизацией.
 
-```bash
-nano .env
-```
-
-```env
-BOT_TOKEN=реальный_токен_от_BotFather
-YTDLP_COOKIES_FILE=/opt/video-bot/cookies.txt
-```
-
-Токен получаете у [@BotFather](https://t.me/BotFather) командой `/newbot`.
-
-## 5. Cookies для Instagram (опционально)
-
-Для загрузок с авторизацией экспортируйте cookies нужного сайта в формате Netscape, сохраните файл на сервере с правами `chmod 600 cookies.txt` и задайте его абсолютный путь в `YTDLP_COOKIES_FILE`. Для публичных видео эту переменную можно пропустить.
-
-## 6. Тестовый запуск
+## Обслуживание
 
 ```bash
-source venv/bin/activate
-python3 video_bot.py
+docker compose ps                  # состояние контейнера
+docker compose logs --tail=50 -f bot # последние записи и новые события
+docker compose up -d               # применить изменения в .env
+docker compose up -d --build       # обновить после изменения кода или Dockerfile
+docker compose stop bot            # остановить бота
 ```
-
-Должно появиться `🤖 Бот запущен!` — напишите боту в Telegram `/start` и проверьте на ссылке.
-
-## 7. Запуск как systemd-сервис
-
-Создайте `/etc/systemd/system/video-bot.service`:
-
-```ini
-[Unit]
-Description=Telegram video download bot
-After=network.target
-
-[Service]
-Type=simple
-User=video-bot
-WorkingDirectory=/opt/video-bot
-ExecStart=/opt/video-bot/venv/bin/python3 /opt/video-bot/video_bot.py
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-```
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now video-bot
-sudo systemctl status video-bot
-journalctl -u video-bot -f   # логи в реальном времени
-```
-
-## 8. Автоудаление файлов с сервера
-
-Уже реализовано в коде:
-- каждое видео скачивается в свою уникальную временную папку;
-- папка удаляется сразу после отправки в Telegram (успешно или с ошибкой — `finally`);
-- на старте бот подчищает `/tmp/video-bot` от возможного мусора с прошлого запуска.
-
-## 9. Обновление yt-dlp
-
-Instagram/TikTok/YouTube часто меняют защиту — старую версию `yt-dlp` из `apt` использовать не стоит, обновляйте через `pip` регулярно (раз в 1-2 недели):
-
-```bash
-cd /opt/video-bot
-source venv/bin/activate
-pip install -U yt-dlp
-sudo systemctl restart video-bot
-```
-
-Это можно добавить в cron.
-
-## 10. Ограничения
-
-- Telegram Bot API без локального сервера не позволяет боту отправлять файлы крупнее **~50 МБ** — бот сам предупредит об этом в чате.
-- Число одновременных загрузок ограничено (`MAX_CONCURRENT_DOWNLOADS = 3` в коде) — чтобы не перегружать сервер.
