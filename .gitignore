@@ -1,6 +1,7 @@
 .env
 .env.*
 cookies.txt
+*_cookies.txt
 cookies.new
 *.sqlite3
 *.sqlite3-*

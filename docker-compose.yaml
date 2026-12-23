@@ -10,6 +10,8 @@ services:
       BOT_TOKEN: ${BOT_TOKEN:?Set BOT_TOKEN in .env}
       BOT_PROXY_URL: ${BOT_PROXY_URL:-}
       YTDLP_COOKIES_FILE: /run/video-bot/cookies.txt
+      YOUTUBE_COOKIES_FILE: /run/video-bot/youtube_cookies.txt
+      INSTAGRAM_COOKIES_FILE: /run/video-bot/instagram_cookies.txt
     volumes:
       - ./volumes/data:/data
       - ./volumes/tmp:/tmp

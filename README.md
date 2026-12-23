@@ -46,9 +46,12 @@
 |---|---|
 | `data/video-bot.sqlite3` | Настройки и Telegram file_id для повторной отправки публичных видео |
 | `tmp/` | Временные файлы загрузок. Бот очищает папку запроса после обработки |
-| `config/cookies.txt` | Необязательные cookies в формате Netscape для сайтов, требующих входа |
+| `config/youtube_cookies.txt` | Cookies YouTube. Если файл отсутствует, используется прежний `config/cookies.txt` |
+| `config/instagram_cookies.txt` | Cookies Instagram для yt-dlp и Instaloader |
 
-Чтобы установить или обновить cookies, выполните `sudo install -m 600 -o 10001 -g 10001 cookies.txt volumes/config/cookies.txt`. Бот прочитает файл при следующей попытке загрузки с авторизацией.
+Экспортируйте cookies нужного сайта в формате Netscape. Например, для Instagram выполните `sudo install -m 600 -o 10001 -g 10001 instagram_cookies.txt volumes/config/instagram_cookies.txt`. Бот прочитает файл при следующем запросе. Учитывайте, что пользователи бота смогут запрашивать видео, доступные этому аккаунту.
+
+Для YouTube бот проверяет до пяти вариантов в пределах выбранного качества. Если yt-dlp не получил видео Instagram, Instaloader пробует скачать первый ролик публикации. Без файла cookies доступна попытка загрузки публичных публикаций.
 
 ## Обслуживание
 

@@ -6,10 +6,11 @@ import logging
 import tempfile
 from weakref import WeakValueDictionary
 from contextlib import asynccontextmanager
+from instagram import instagram_video
 from downloader import fetch_format, prepare_download
 from formats import candidates
 from bot_store import Store
-from video_links import SITE_NAMES, URL_RE, first_supported_link
+from video_links import site_name, SITE_NAMES, URL_RE, first_supported_link
 from dotenv import load_dotenv
 
 import yt_dlp
@@ -43,6 +44,18 @@ MAX_TELEGRAM_UPLOAD = 50 * 1024 * 1024
 # Файл с куками (формат Netscape/cookies.txt) для сайтов, требующих авторизацию —
 COOKIES_FILE = os.environ.get("YTDLP_COOKIES_FILE")
 PROXY_URL = os.environ.get("BOT_PROXY_URL")
+if PROXY_URL:
+    # Instaloader создаёт собственные сессии requests.
+    os.environ["HTTPS_PROXY"] = PROXY_URL.replace("socks5://", "socks5h://", 1)
+
+
+def cookies_for(site):
+    if site == "Instagram":
+        return os.getenv("INSTAGRAM_COOKIES_FILE")
+    if site == "YouTube":
+        path = os.getenv("YOUTUBE_COOKIES_FILE")
+        return path if path and os.path.isfile(path) else COOKIES_FILE
+    return None
 
 # Ограничиваем число одновременных загрузок, чтобы не положить сервер
 MAX_CONCURRENT_DOWNLOADS = 3
@@ -74,19 +87,86 @@ async def _keep_chat_action_alive(context: ContextTypes.DEFAULT_TYPE, chat_id: i
 
 
 async def deliver(url, message, context, ceiling, work_dir):
+    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Открыть оригинал", url=url)]])
+    site = site_name(url)
+    cookies = cookies_for(site)
+    try:
+        info, options = await prepare_download(url, work_dir, MAX_TELEGRAM_UPLOAD, PROXY_URL, cookies)
+        formats = candidates(info, ceiling, MAX_TELEGRAM_UPLOAD)
+        if formats:
+            return await send_formats(url, message, context, info, options, formats, keyboard, site)
+    except (yt_dlp.utils.DownloadError, ValueError):
+        if site != "Instagram":
+            raise
+    if site == "Instagram":
+        try:
+            path = await asyncio.to_thread(instagram_video, url, work_dir, cookies, MAX_TELEGRAM_UPLOAD, ceiling)
+        except OverflowError:
+            await message.reply_text("Видео Instagram превышает лимит 50 МБ.")
+            return False
+        except Exception as error:
+            log.warning("Instagram fallback: %s", type(error).__name__)
+            await message.reply_text("Instagram не отдал видео. Проверьте доступ к публикации и авторизацию.")
+            return False
+        if not path:
+            await message.reply_text("В этой публикации не найдено видео.")
+            return False
+        await upload(message, path, keyboard)
+        return True
+    await message.reply_text(f"Нет подходящего формата до {ceiling}p в пределах 50 МБ.")
+    return False
+
+
+async def upload(message, path, keyboard):
+    with open(path, "rb") as video:
+        return await message.reply_video(
+            video, do_quote=False, supports_streaming=True, reply_markup=keyboard,
+            write_timeout=120, read_timeout=120,
+        )
+
+
+async def send_formats(url, message, context, info, options, formats, keyboard, site):
     store = context.bot_data["store"]
-    info, options = await prepare_download(url, work_dir, MAX_TELEGRAM_UPLOAD, PROXY_URL, COOKIES_FILE)
-    formats = candidates(info, ceiling, MAX_TELEGRAM_UPLOAD)
-    if not formats:
-        await message.reply_text(f"Нет готового видео со звуком до {ceiling}p в пределах 50 МБ.")
-        return False
-    fmt = formats[0]
+    attempts = formats[:1]
+    if site == "YouTube":
+        # Сначала по одному варианту каждого разрешения, затем альтернативные кодеки.
+        by_height = {}
+        for fmt in formats:
+            by_height.setdefault(fmt["height"], fmt)
+        attempts = list(by_height.values())
+        attempts.extend(fmt for fmt in formats if fmt is not by_height[fmt["height"]])
+    attempts = attempts[:5]
+    for fmt in attempts:
+        try:
+            if await send_format(url, message, context, info, options, fmt, keyboard, store):
+                return True
+        except yt_dlp.utils.DownloadError:
+            if fmt is attempts[-1]:
+                raise
+            continue
+        if site == "Instagram":
+            raise ValueError("Instagram format unavailable")
+    fmt = attempts[-1]
+    lower = [f["height"] for f in formats if 0 < (f.get("height") or 0)
+             < (fmt.get("height") or 0) and f["height"] <= 480]
+    retry = None
+    if lower and message.from_user:
+        height = max(lower)
+        retry = InlineKeyboardMarkup([[InlineKeyboardButton(
+            f"Попробовать {height}p", callback_data=f"retry:{message.from_user.id}:{height}"
+        )]])
+    await message.reply_text("Видео не удалось скачать в пределах 50 МБ.",
+                             reply_to_message_id=message.message_id, reply_markup=retry)
+    return False
+
+
+
+async def send_format(url, message, context, info, options, fmt, keyboard, store):
     source = f"{info['extractor_key']}:{info['id']}"
     key = None
     if ("cookiefile" not in options and info.get("availability") == "public"
             and not info.get("is_live")):
         key = (context.bot.id, source, fmt["format_id"])
-    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Открыть оригинал", url=url)]])
     async with share_format(key):
         cached = store.file_id(key) if key else None
         if cached:
@@ -99,20 +179,10 @@ async def deliver(url, message, context, ceiling, work_dir):
                 store.forget(key)
         path = await asyncio.to_thread(fetch_format, url, options, fmt)
         if path is None or os.path.getsize(path) > MAX_TELEGRAM_UPLOAD:
-            lower = [f["height"] for f in formats if 0 < (f.get("height") or 0)
-                     < (fmt.get("height") or 0) and f["height"] <= 480]
-            retry = None
-            if lower and message.from_user:
-                height = max(lower)
-                retry = InlineKeyboardMarkup([[InlineKeyboardButton(
-                    f"Попробовать {height}p", callback_data=f"retry:{message.from_user.id}:{height}"
-                )]])
-            await message.reply_text("Видео не удалось скачать в пределах 50 МБ.",
-                                     reply_to_message_id=message.message_id, reply_markup=retry)
+            if path:
+                os.remove(path)
             return False
-        with open(path, "rb") as video:
-            sent = await message.reply_video(video, do_quote=False, supports_streaming=True, reply_markup=keyboard,
-                                            write_timeout=120, read_timeout=120)
+        sent = await upload(message, path, keyboard)
         if key and sent.video:
             store.save(key, sent.video.file_id)
         return True

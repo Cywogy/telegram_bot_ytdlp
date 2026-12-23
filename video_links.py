@@ -16,21 +16,20 @@ SITE_NAMES = ", ".join(SUPPORTED_SITES)
 URL_RE = re.compile(r"""https?://[^\s<>"«»]+""", re.IGNORECASE)
 
 
-def is_supported(url: str) -> bool:
+def site_name(url: str) -> str | None:
     try:
         parts = urlsplit(url)
         host = parts.hostname
         if parts.scheme not in ("http", "https") or parts.username is not None:
-            return False
+            return None
         if not host or parts.port not in (None, 80, 443):
-            return False
+            return None
     except ValueError:
-        return False
-    return any(
-        host == domain or host.endswith("." + domain)
-        for domains in SUPPORTED_SITES.values()
-        for domain in domains
-    )
+        return None
+    for name, domains in SUPPORTED_SITES.items():
+        if any(host == domain or host.endswith("." + domain) for domain in domains):
+            return name
+    return None
 
 
 def first_supported_link(text: str):
@@ -38,6 +37,6 @@ def first_supported_link(text: str):
         url = match.group().rstrip(".,!?'")
         while url.endswith(")") and url.count(")") > url.count("("):
             url = url[:-1]
-        if is_supported(url):
+        if site_name(url):
             return url
     return None

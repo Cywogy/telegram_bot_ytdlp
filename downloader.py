@@ -24,7 +24,7 @@ def fetch_format(url, options, fmt):
 
 async def prepare_download(url, work_dir, limit, proxy_url, cookies_file):
     options = dict(quiet=True, no_warnings=True, cachedir=False, noplaylist=True, playlistend=1,
-                   socket_timeout=30,
+                   socket_timeout=30, js_runtimes={"node": {}},
                    max_filesize=limit,
                    outtmpl=os.path.join(work_dir, "%(id)s.%(format_id)s.%(ext)s"),
                    restrictfilenames=True)
