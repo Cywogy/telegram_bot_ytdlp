@@ -5,8 +5,9 @@ import asyncio
 import logging
 import tempfile
 from weakref import WeakValueDictionary
-from contextlib import asynccontextmanager
-from instagram import instagram_video
+from contextlib import ExitStack, asynccontextmanager
+from urllib.parse import urlsplit
+from instagram import instagram_media
 from downloader import fetch_format, prepare_download
 from formats import candidates
 from bot_store import Store
@@ -14,7 +15,9 @@ from video_links import site_name, SITE_NAMES, URL_RE, first_supported_link
 from dotenv import load_dotenv
 
 import yt_dlp
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    InlineKeyboardButton, InlineKeyboardMarkup, InputFile, InputMediaPhoto, InputMediaVideo, Update,
+)
 from telegram.constants import ChatAction
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
@@ -90,31 +93,59 @@ async def deliver(url, message, context, ceiling, work_dir):
     keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Открыть оригинал", url=url)]])
     site = site_name(url)
     cookies = cookies_for(site)
-    try:
-        info, options = await prepare_download(url, work_dir, MAX_TELEGRAM_UPLOAD, PROXY_URL, cookies)
-        formats = candidates(info, ceiling, MAX_TELEGRAM_UPLOAD)
-        if formats:
-            return await send_formats(url, message, context, info, options, formats, keyboard, site)
-    except (yt_dlp.utils.DownloadError, ValueError):
-        if site != "Instagram":
-            raise
+    # yt-dlp может вернуть только видео из смешанной карусели.
+    instagram_post = site == "Instagram" and "/p/" in urlsplit(url).path
+    if not instagram_post:
+        try:
+            info, options = await prepare_download(url, work_dir, MAX_TELEGRAM_UPLOAD, PROXY_URL, cookies)
+            formats = candidates(info, ceiling, MAX_TELEGRAM_UPLOAD)
+            if formats:
+                return await send_formats(url, message, context, info, options, formats, keyboard, site)
+        except (yt_dlp.utils.DownloadError, ValueError):
+            if site != "Instagram":
+                raise
     if site == "Instagram":
         try:
-            path = await asyncio.to_thread(instagram_video, url, work_dir, cookies, MAX_TELEGRAM_UPLOAD, ceiling)
+            paths = await asyncio.to_thread(instagram_media, url, work_dir, cookies, MAX_TELEGRAM_UPLOAD, ceiling)
         except OverflowError:
-            await message.reply_text("Видео Instagram превышает лимит 50 МБ.")
+            await message.reply_text("Файл Instagram слишком большой. Лимит фото — 10 МБ, видео — 50 МБ.")
             return False
         except Exception as error:
             log.warning("Instagram fallback: %s", type(error).__name__)
-            await message.reply_text("Instagram не отдал видео. Проверьте доступ к публикации и авторизацию.")
+            await message.reply_text("Instagram не отдал публикацию. Проверьте доступ к публикации и авторизацию.")
             return False
-        if not path:
-            await message.reply_text("В этой публикации не найдено видео.")
+        if not paths:
+            await message.reply_text("В публикации нет доступных фото или видео.")
             return False
-        await upload(message, path, keyboard)
+        await send_instagram(message, paths, keyboard, url)
         return True
     await message.reply_text(f"Нет подходящего формата до {ceiling}p в пределах 50 МБ.")
     return False
+
+
+async def send_instagram(message, paths, keyboard, url):
+    if len(paths) == 1:
+        if paths[0].suffix == ".mp4":
+            await upload(message, paths[0], keyboard)
+        else:
+            await message.reply_photo(paths[0], do_quote=False, reply_markup=keyboard, write_timeout=120)
+        return
+
+    while paths:
+        # Telegram принимает 2–10 вложений. Для 11 элементов делим на 9 + 2.
+        size = 9 if len(paths) == 11 else 10
+        batch, paths = paths[:size], paths[size:]
+        with ExitStack() as stack:
+            album = []
+            for path in batch:
+                stream = stack.enter_context(path.open("rb"))
+                media = InputFile(stream, attach=True, read_file_handle=False)
+                caption = None if album else url
+                if path.suffix == ".mp4":
+                    album.append(InputMediaVideo(media, caption=caption, supports_streaming=True))
+                else:
+                    album.append(InputMediaPhoto(media, caption=caption))
+            await message.reply_media_group(album, do_quote=False, write_timeout=240, read_timeout=120)
 
 
 async def upload(message, path, keyboard):

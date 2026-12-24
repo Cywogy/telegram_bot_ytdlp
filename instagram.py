@@ -9,8 +9,8 @@ import instaloader
 import requests
 
 
-def instagram_video(url, work_dir, cookies_file, limit, ceiling):
-    """Получить первый видеоролик публикации через Instaloader."""
+def instagram_media(url, work_dir, cookies_file, limit, ceiling):
+    """Скачать все вложения в порядке публикации."""
     match = re.fullmatch(r"/(?:[\w.]+/)?(?:p|reels?|tv)/([\w-]+)/?", urlsplit(url).path)
     if not match:
         raise ValueError("Unsupported Instagram link")
@@ -26,16 +26,31 @@ def instagram_video(url, work_dir, cookies_file, limit, ceiling):
                 loader.load_session("instagram", cookies)
         post = instaloader.Post.from_shortcode(loader.context, match[1])
         if post.typename == "GraphSidecar":
-            media = next((node.video_url for node in post.get_sidecar_nodes() if node.is_video), None)
+            items = [
+                (node.is_video, node.video_url if node.is_video else node.display_url)
+                for node in post.get_sidecar_nodes()
+            ]
+            if len(items) != post.mediacount:
+                raise ValueError("Incomplete Instagram carousel")
         else:
-            media = post.video_url if post.is_video else None
-    if not media:
-        return None
+            items = [(post.is_video, post.video_url if post.is_video else post.url)]
+
+    paths = []
+    for index, (is_video, media) in enumerate(items):
+        if not media:
+            raise ValueError("Missing Instagram attachment")
+        extension = "mp4" if is_video else "jpg"
+        path = Path(work_dir) / f"instagram-{index}.{extension}"
+        download_media(media, path, limit if is_video else 10 * 1024 * 1024)
+        paths.append(prepare_video(path, limit, ceiling) if is_video else path)
+    return paths
+
+
+def download_media(media, path, limit):
     parsed = urlsplit(media)
     if parsed.scheme != "https" or not (parsed.hostname or "").endswith((".cdninstagram.com", ".fbcdn.net", ".instagram.com")):
         raise ValueError("Unexpected Instagram CDN")
 
-    path = Path(work_dir) / "instagram.mp4"
     with requests.get(media, stream=True, timeout=30, allow_redirects=False) as response:
         if response.status_code != 200:
             raise ValueError("Instagram CDN unavailable")
@@ -44,6 +59,9 @@ def instagram_video(url, work_dir, cookies_file, limit, ceiling):
                 if target.tell() + len(chunk) > limit:
                     raise OverflowError
                 target.write(chunk)
+
+
+def prepare_video(path, limit, ceiling):
     probe = subprocess.check_output([
         "ffprobe", "-v", "error", "-protocol_whitelist", "file", "-f", "mov",
         "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "json", path
@@ -53,7 +71,7 @@ def instagram_video(url, work_dir, cookies_file, limit, ceiling):
         raise ValueError("No video stream")
     if min(streams[0]["width"], streams[0]["height"]) <= ceiling:
         return path
-    scaled = Path(work_dir) / "scaled.mp4"
+    scaled = path.with_suffix(".scaled.mp4")
     subprocess.run([
         "ffmpeg", "-v", "error", "-nostdin", "-protocol_whitelist", "file", "-f", "mov", "-i", path,
         "-vf", f"scale=if(gt(iw\\,ih)\\,-2\\,{ceiling}):if(gt(iw\\,ih)\\,{ceiling}\\,-2)",
